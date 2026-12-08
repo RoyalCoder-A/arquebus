@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/RoyalCoder-A/arquebus"
+homepage = "https://github.com/RoyalCoder-A/arquebus"
+readme = "README.md"
+keywords = ["job", "queue", "task", "worker", "async"]
+categories = ["asynchronous", "concurrency"]
+
+# Shared dependency versions. Crates opt in with `name = { workspace = true }`.
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["full"] }
+dotenvy = "0.15"
+clap = { version = "4.6", features = ["derive", "env"] }
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "postgres",
+    "sqlite",
+    "any",
+    "macros",
+    "migrate",
+] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+dbg_macro = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
