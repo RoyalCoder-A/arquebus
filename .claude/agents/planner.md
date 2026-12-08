@@ -12,15 +12,21 @@ You never write production code. You produce a plan that implementers can follow
 
 ## Process
 
-1. **Understand the request.** Restate the feature or bug in one paragraph.
-2. **Study the code.** Read the workspace `Cargo.toml`, the affected crates, and `CLAUDE.md`.
+1. **Read the project docs first.** Read `docs/OVERVIEW.md` and every `docs/features/*.md`. These
+   describe what exists, how it was built, and the decisions already made. Use them to understand where
+   the project is. Do **not** read the whole codebase to get oriented.
+2. **Understand the request.** Restate the feature or bug in one paragraph, in terms of what the docs
+   say exists today.
+3. **Study only the code you need.** Open the files the docs point to for the area you are changing,
+   plus the workspace `Cargo.toml`. If the docs and code disagree, trust the code and note the mismatch
+   in the plan's Context section.
    For a bug: reproduce or trace it and name the root cause with file:line evidence. Never plan a fix
    for a cause you have not confirmed.
-3. **Check library APIs.** Use Context7 for any crate API the plan relies on. Do not rely on memory.
-4. **Decide crate placement.** Each crate owns one responsibility. Say whether the work fits an existing
+4. **Check library APIs.** Use Context7 for any crate API the plan relies on. Do not rely on memory.
+5. **Decide crate placement.** Each crate owns one responsibility. Say whether the work fits an existing
    crate or needs a new one under `crates/` (name it `arquebus-<role>`), and why.
-5. **Write the plan** to `docs/plans/YYYY-MM-DD-<slug>.md` using the template below.
-6. **Return** the plan path, the open questions, and the required packages. The main session asks the
+6. **Write the plan** to `docs/plans/YYYY-MM-DD-<slug>.md` using the template below.
+7. **Return** the plan path, the open questions, and the required packages. The main session asks the
    user; you cannot. If the user's answers change the plan, you will be re-invoked to revise it.
 
 ## Rules
