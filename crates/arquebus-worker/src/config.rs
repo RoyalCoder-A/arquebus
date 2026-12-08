@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use arquebus_proto::AuthToken;
+
 /// Configuration of [`Worker::run`](crate::Worker::run).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
@@ -23,6 +25,12 @@ pub struct WorkerConfig {
     pub handshake_timeout: Duration,
     /// How long shutdown waits for running attempts to finish. Default: 30 s.
     pub shutdown_grace: Duration,
+    /// Shared secret token sent in every `Hello` (the first connection and every reconnect or
+    /// resume). Must equal the broker's configured token when the broker has authentication
+    /// enabled; if the broker rejects it, [`Worker::run`](crate::Worker::run) returns
+    /// [`WorkerError::Unauthorized`](crate::WorkerError::Unauthorized) and does not reconnect.
+    /// The token travels unencrypted over the connection. Default: `None` (no token sent).
+    pub auth_token: Option<AuthToken>,
 }
 
 impl Default for WorkerConfig {
@@ -33,6 +41,7 @@ impl Default for WorkerConfig {
             reconnect: ReconnectPolicy::default(),
             handshake_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(30),
+            auth_token: None,
         }
     }
 }

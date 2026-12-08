@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::AuthToken;
 use crate::policy::{JobKind, JobPolicy};
 
 /// First frame sent by the connecting side (client or worker).
@@ -14,6 +15,11 @@ use crate::policy::{JobKind, JobPolicy};
 pub struct Hello {
     /// Protocol version spoken by the sender. Currently [`Hello::PROTOCOL_VERSION`].
     pub protocol: u32,
+    /// Shared secret token, required when the broker has authentication enabled; ignored
+    /// otherwise. Shared by both roles. Omitted from the JSON frame when `None` and accepted when
+    /// absent. It travels in clear text; its `Debug` output is redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<AuthToken>,
     /// Role of the connecting side.
     pub role: Role,
 }
@@ -108,6 +114,11 @@ pub enum HelloReply {
         /// Human-readable reason.
         reason: String,
     },
+    /// The broker requires a token and the [`Hello`] carried none or a wrong one. The connection is
+    /// then closed.
+    ///
+    /// The reply does not distinguish a missing token from a wrong one.
+    Unauthorized {},
 }
 
 /// How long the broker waits for a job to reach a final state before replying.

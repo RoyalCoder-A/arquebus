@@ -179,6 +179,8 @@ impl<S: Send + Sync + 'static> Worker<S> {
     /// - [`WorkerError::Io`] if `addr` cannot be resolved, or the link thread fails.
     /// - [`WorkerError::ThreadSpawn`] if the link thread cannot be started.
     /// - [`WorkerError::Rejected`] if the broker rejects the worker at `Hello` (not retried).
+    /// - [`WorkerError::Unauthorized`] if the broker rejects the worker's authentication token
+    ///   ([`WorkerConfig::auth_token`]) at `Hello` (not retried).
     pub async fn run(
         self,
         addr: impl ToSocketAddrs,
@@ -245,6 +247,7 @@ impl<S: Send + Sync + 'static> Worker<S> {
             reconnect: config.reconnect,
             handshake_timeout: config.handshake_timeout,
             jobs: declarations,
+            auth_token: config.auth_token,
             in_flight: executor.in_flight(),
             events: events_tx,
             commands: commands_rx,

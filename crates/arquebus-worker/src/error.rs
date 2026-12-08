@@ -12,6 +12,10 @@ pub enum WorkerError {
     /// The broker rejected the worker at `Hello`. The worker does not reconnect.
     #[error("the broker rejected the worker: {0}")]
     Rejected(String),
+    /// The broker rejected the worker's authentication token at `Hello` (missing or wrong token).
+    /// The worker does not reconnect.
+    #[error("the broker rejected the worker's authentication token")]
+    Unauthorized,
     /// An I/O error, for example while resolving the broker address.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),

@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use arquebus_proto::AuthToken;
+
 /// Configuration of a broker started with [`run`](crate::run).
 ///
 /// Build it from [`BrokerConfig::default`] and override the fields you need.
@@ -41,6 +43,18 @@ pub struct BrokerConfig {
     /// governs idle workers). It also bounds writes: a single frame the broker sends that is not
     /// written completely within this time closes the connection. Default: 30 s.
     pub frame_read_timeout: Duration,
+    /// Shared secret every connection (client or worker) must present in its `Hello`.
+    /// Default: `None`.
+    ///
+    /// When `Some`, a `Hello` whose token is missing or not equal to this one is answered
+    /// `Unauthorized {}` and the connection is closed. When `None`, authentication is disabled:
+    /// any token sent is ignored and [`run`](crate::run) logs a warning at start-up.
+    ///
+    /// [`run`](crate::run) rejects a `Some` token whose length in bytes is outside
+    /// [`AuthToken::MIN_LEN`]..=[`AuthToken::MAX_LEN`] with
+    /// [`BrokerError::Config`](crate::BrokerError::Config). This covers tokens built through
+    /// `Deserialize`, which skips [`AuthToken::new`]'s check.
+    pub auth_token: Option<AuthToken>,
 }
 
 impl BrokerConfig {
@@ -62,6 +76,7 @@ impl Default for BrokerConfig {
             max_connections: 1024,
             max_pending_waits_per_conn: 1024,
             frame_read_timeout: Duration::from_secs(30),
+            auth_token: None,
         }
     }
 }

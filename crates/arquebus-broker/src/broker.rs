@@ -7,6 +7,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arquebus_proto::AuthToken;
 use arquebus_repo::Repo;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -29,7 +30,8 @@ const REFUSED_WARN_EVERY: Duration = Duration::from_secs(10);
 
 /// Runs a broker until `shutdown` completes or the listener fails.
 ///
-/// Start-up: runs the backend's migrations if [`BrokerConfig::run_migrations`] is set, then treats
+/// Start-up: logs a warning if [`BrokerConfig::auth_token`] is `None` (authentication disabled),
+/// runs the backend's migrations if [`BrokerConfig::run_migrations`] is set, then treats
 /// every job left `running` by a previous broker as a worker failure. It then serves client and
 /// worker connections on `listener` and runs the dispatcher, the liveness check, and the cleanup of
 /// expired finished jobs in the background.
@@ -42,7 +44,9 @@ const REFUSED_WARN_EVERY: Duration = Duration::from_secs(10);
 /// # Errors
 ///
 /// - [`BrokerError::Config`] if [`BrokerConfig::max_message_size`] is below
-///   [`BrokerConfig::MIN_MAX_MESSAGE_SIZE`] (checked before anything else).
+///   [`BrokerConfig::MIN_MAX_MESSAGE_SIZE`], or if [`BrokerConfig::auth_token`] is `Some` and its
+///   length in bytes is outside [`AuthToken::MIN_LEN`]..=[`AuthToken::MAX_LEN`] (both checked before
+///   anything else; the error message gives lengths only, never the token).
 /// - [`BrokerError::Repo`] if migrations or start-up recovery fail.
 /// - [`BrokerError::Io`] if the listener fails (per-connection accept errors such as an aborted
 ///   connection are logged and skipped).
@@ -58,6 +62,21 @@ pub async fn run<R: Repo>(
             config.max_message_size,
             BrokerConfig::MIN_MAX_MESSAGE_SIZE
         )));
+    }
+    if let Some(token) = &config.auth_token {
+        let len = token.expose_secret().len();
+        if !(AuthToken::MIN_LEN..=AuthToken::MAX_LEN).contains(&len) {
+            return Err(BrokerError::Config(format!(
+                "auth_token is {len} bytes long; it must be between {} and {} bytes",
+                AuthToken::MIN_LEN,
+                AuthToken::MAX_LEN
+            )));
+        }
+    }
+    if config.auth_token.is_none() {
+        tracing::warn!(
+            "authentication is disabled; anyone who can reach the listener can use the broker"
+        );
     }
     if config.run_migrations {
         repo.migrate().await?;

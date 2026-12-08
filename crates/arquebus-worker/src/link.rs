@@ -33,8 +33,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use arquebus_proto::{
-    AttemptOutcome, BrokerToWorker, FrameReader, FrameWriter, HeldJob, Hello, HelloReply,
-    JobDeclaration, ProtoError, Resume, Role, WorkerMsg, split,
+    AttemptOutcome, AuthToken, BrokerToWorker, FrameReader, FrameWriter, HeldJob, Hello,
+    HelloReply, JobDeclaration, ProtoError, Resume, Role, WorkerMsg, split,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -129,6 +129,8 @@ pub(crate) struct LinkParams {
     pub(crate) handshake_timeout: Duration,
     /// Job declarations sent in `Hello`.
     pub(crate) jobs: Vec<JobDeclaration>,
+    /// Shared secret token sent in every `Hello`.
+    pub(crate) auth_token: Option<AuthToken>,
     /// The executor's in-flight table (for `held`).
     pub(crate) in_flight: InFlightTable,
     /// Events to the executor.
@@ -138,7 +140,8 @@ pub(crate) struct LinkParams {
 }
 
 /// Starts the link thread. Its result is `Err(WorkerError::Rejected)` if the broker rejected the
-/// worker, `Err(WorkerError::Io)` if its runtime could not be built, and `Ok(())` otherwise.
+/// worker, `Err(WorkerError::Unauthorized)` if the broker rejected its token,
+/// `Err(WorkerError::Io)` if its runtime could not be built, and `Ok(())` otherwise.
 pub(crate) fn spawn(
     params: LinkParams,
 ) -> Result<JoinHandle<Result<(), WorkerError>>, WorkerError> {
@@ -167,6 +170,8 @@ enum Stop {
     Exit,
     /// The broker rejected the worker at `Hello`.
     Rejected(String),
+    /// The broker rejected the worker's authentication token at `Hello`.
+    Unauthorized,
 }
 
 /// The current broker session.
@@ -194,6 +199,7 @@ struct Link {
     reconnect: ReconnectPolicy,
     handshake_timeout: Duration,
     jobs: Vec<JobDeclaration>,
+    auth_token: Option<AuthToken>,
     in_flight: InFlightTable,
     events: UnboundedSender<LinkEvent>,
     commands: UnboundedReceiver<LinkCommand>,
@@ -217,6 +223,7 @@ impl Link {
             reconnect: params.reconnect.clamped(),
             handshake_timeout: params.handshake_timeout,
             jobs: params.jobs,
+            auth_token: params.auth_token,
             in_flight: params.in_flight,
             events: params.events,
             commands: params.commands,
@@ -240,6 +247,13 @@ impl Link {
                 Err(Stop::Rejected(reason)) => {
                     warn!(reason, "the broker rejected the worker");
                     return Err(WorkerError::Rejected(reason));
+                }
+                Err(Stop::Unauthorized) => {
+                    error!(
+                        addr = %self.addr,
+                        "the broker rejected the worker's authentication token; not reconnecting"
+                    );
+                    return Err(WorkerError::Unauthorized);
                 }
             }
         }
@@ -356,6 +370,21 @@ impl Link {
         }
     }
 
+    /// The worker `Hello`, carrying the configured token (if any) and `resume`.
+    fn hello(&self, resume: Option<Resume>) -> Hello {
+        Hello {
+            protocol: Hello::PROTOCOL_VERSION,
+            token: self.auth_token.clone(),
+            role: Role::Worker {
+                name: self.name.clone(),
+                heartbeat_interval_ms: u64::try_from(self.heartbeat_interval.as_millis())
+                    .unwrap_or(u64::MAX),
+                jobs: self.jobs.clone(),
+                resume,
+            },
+        }
+    }
+
     /// Connects and performs the `Hello` handshake. Returns `Ok(None)` when the attempt failed and
     /// should be retried.
     async fn connect(&mut self) -> Result<Option<(FrameReader, FrameWriter)>, Stop> {
@@ -378,16 +407,7 @@ impl Link {
             }
         });
         let resuming = resume.is_some();
-        let hello = Hello {
-            protocol: Hello::PROTOCOL_VERSION,
-            role: Role::Worker {
-                name: self.name.clone(),
-                heartbeat_interval_ms: u64::try_from(self.heartbeat_interval.as_millis())
-                    .unwrap_or(u64::MAX),
-                jobs: self.jobs.clone(),
-                resume,
-            },
-        };
+        let hello = self.hello(resume);
 
         let mut handshake = pin!(handshake(self.addr, hello, self.handshake_timeout));
         let result = loop {
@@ -444,6 +464,7 @@ impl Link {
                 Ok(Some((reader, writer)))
             }
             Ok((_, HelloReply::Rejected { reason })) => Err(Stop::Rejected(reason)),
+            Ok((_, HelloReply::Unauthorized {})) => Err(Stop::Unauthorized),
             Ok((_, HelloReply::ClientWelcome {})) => {
                 warn!(
                     addr = %self.addr,

@@ -1,5 +1,10 @@
 //! One task per TCP connection: reads `Hello`, then serves a client or a worker.
 //!
+//! `Hello` is checked in order: protocol version (else `Rejected`), then, if the broker has an
+//! `auth_token`, the presented token (missing or wrong: `Unauthorized {}`, logged at `warn` with the
+//! peer and role kind only). Both failures close the connection before any client request is
+//! served or any worker session is opened or resumed. `Hello` and its token are never logged.
+//!
 //! Malformed frames and protocol violations close only the offending connection. Message bodies are
 //! never logged (they may carry payloads or results).
 //!
@@ -134,6 +139,21 @@ pub(crate) async fn handle<R: Repo>(
         reject(peer, &mut writer, reason, ctx.config.frame_read_timeout).await;
         return;
     }
+    if let Some(expected) = &ctx.config.auth_token {
+        let authorized = hello
+            .token
+            .as_ref()
+            .is_some_and(|presented| expected.verify(presented));
+        if !authorized {
+            let role_kind = match &hello.role {
+                Role::Client => "client",
+                Role::Worker { .. } => "worker",
+                _ => "unknown",
+            };
+            unauthorized(peer, &mut writer, role_kind, ctx.config.frame_read_timeout).await;
+            return;
+        }
+    }
 
     let io = Io {
         peer,
@@ -246,6 +266,21 @@ async fn reject(peer: SocketAddr, writer: &mut FrameWriter, reason: String, time
     let reply = HelloReply::Rejected { reason };
     // Failures are logged by `write_handshake`; the connection closes either way.
     let _ = write_handshake(peer, writer, &reply, timeout).await;
+}
+
+/// Replies `Unauthorized {}` (bounded by `timeout`); the caller then closes the connection.
+///
+/// Logs only the peer address and the role kind (`"client"`, `"worker"` or `"unknown"`), never
+/// the presented token or the worker's name.
+async fn unauthorized(
+    peer: SocketAddr,
+    writer: &mut FrameWriter,
+    role_kind: &'static str,
+    timeout: Duration,
+) {
+    tracing::warn!(%peer, role = role_kind, "authentication failed; closing connection");
+    // Failures are logged by `write_handshake`; the connection closes either way.
+    let _ = write_handshake(peer, writer, &HelloReply::Unauthorized {}, timeout).await;
 }
 
 /// Writes a handshake reply directly (before the writer task exists). The write must finish

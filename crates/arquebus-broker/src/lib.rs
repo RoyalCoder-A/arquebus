@@ -38,8 +38,11 @@
 //! `Hello` is rejected with a human-readable reason when the protocol version is unsupported, when
 //! a worker declares the same job name twice, a `max_concurrency` or `max_attempts` above
 //! `i32::MAX`, or a heartbeat interval below 100 ms, when `2 × heartbeat interval > dead_after`,
-//! or when a declaration conflicts with a connected worker's. Accepted workers get `Welcome` (with
-//! the broker's maximum message size, which the worker adopts); clients get `ClientWelcome`.
+//! or when a declaration conflicts with a connected worker's. When [`BrokerConfig::auth_token`] is
+//! set, a `Hello` (client or worker) with a missing or wrong token is answered `Unauthorized {}` and
+//! the connection is closed, before any client request is served or any worker session is opened or
+//! resumed. Accepted workers get `Welcome` (with the broker's maximum message size, which the worker
+//! adopts); clients get `ClientWelcome`.
 //!
 //! ## Limits
 //!
@@ -62,8 +65,15 @@
 //!
 //! ## Security
 //!
-//! The arquebus protocol is **unencrypted and unauthenticated**. Anyone who can reach the listener can
-//! submit jobs, read results, and act as a worker. Bind the listener to a trusted network only.
+//! Authentication is optional: set [`BrokerConfig::auth_token`] to one shared secret
+//! ([`AuthToken`]; create one with [`AuthToken::generate`]) and every client and worker must present
+//! it in its `Hello`. Tokens are compared in constant time and never logged. With `auth_token: None`
+//! (the default) authentication is disabled, anyone who can reach the listener can submit jobs, read
+//! results, and act as a worker, and [`run`] logs a warning at start-up.
+//!
+//! The protocol is **unencrypted**: the token travels in clear over plain TCP, so anyone who can
+//! observe the network can capture it. TLS is not provided. Bind the listener to a trusted network,
+//! or tunnel the connection (VPN, SSH, stunnel).
 
 mod broker;
 mod cleanup;
@@ -76,6 +86,7 @@ mod liveness;
 mod registry;
 mod service;
 
+pub use arquebus_proto::{AuthToken, GenerateAuthTokenError, InvalidAuthToken};
 pub use arquebus_repo;
 pub use broker::run;
 pub use config::BrokerConfig;

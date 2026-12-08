@@ -13,7 +13,19 @@
 //!
 //! The broker module also re-exports the storage traits as `broker::arquebus_repo`.
 //!
-//! The arquebus protocol is unencrypted and unauthenticated; bind brokers to a trusted network only.
+//! ## Security
+//!
+//! Authentication is optional and uses one shared secret token. Set the same `AuthToken` on
+//! `broker::BrokerConfig::auth_token` and `worker::WorkerConfig::auth_token`; clients send it in
+//! their `Hello` too. `AuthToken` is re-exported as `broker::AuthToken` and `worker::AuthToken`.
+//! Create a fresh random token with `AuthToken::generate()`. A connection with a missing or wrong
+//! token is answered with `Unauthorized` and closed. With no token configured (the default), the
+//! broker accepts anyone who can reach its port and logs a warning at start-up.
+//!
+//! The protocol is unencrypted: the token travels in clear over plain TCP, so anyone who can observe
+//! the network can capture it. TLS is not provided. Bind brokers to a trusted network only, or
+//! tunnel the connection (VPN, SSH, stunnel).
+//!
 //! Each broker needs a database dedicated to arquebus.
 //!
 //! This crate is under early development. Its API is not stable yet.

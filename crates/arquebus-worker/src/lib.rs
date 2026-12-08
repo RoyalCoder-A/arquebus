@@ -25,8 +25,15 @@
 //!
 //! ## Security
 //!
-//! The arquebus protocol is **unencrypted and unauthenticated**. Connect workers to a broker on a
-//! trusted network only.
+//! The broker can require a shared secret token. Set [`WorkerConfig::auth_token`] to the broker's
+//! token (create one with [`AuthToken::generate`]); the worker sends it in every `Hello`, including
+//! reconnects and resumes. If the broker rejects it, `Worker::run` returns
+//! `WorkerError::Unauthorized` and does not reconnect. [`AuthToken`]'s `Debug` output is redacted
+//! and the token is never logged.
+//!
+//! The connection is **not encrypted**: the token travels in clear over plain TCP, so anyone who
+//! can observe the network can capture it. TLS is not provided. Connect workers to a broker on a
+//! trusted network only, or tunnel the connection (VPN, SSH, stunnel).
 
 mod config;
 mod cpu;
@@ -37,7 +44,10 @@ mod link;
 mod options;
 mod worker;
 
-pub use arquebus_proto::{Backoff, JobKind, OnWorkerFailure, RetryPolicy};
+pub use arquebus_proto::{
+    AuthToken, Backoff, GenerateAuthTokenError, InvalidAuthToken, JobKind, OnWorkerFailure,
+    RetryPolicy,
+};
 pub use config::{ReconnectPolicy, WorkerConfig};
 pub use error::WorkerError;
 pub use handler::{CpuHandler, IoHandler, Json, Payload, State};
