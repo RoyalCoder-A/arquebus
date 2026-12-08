@@ -1,0 +1,20 @@
+[package]
+name = "arquebus-postgres"
+description = "PostgreSQL storage backend for the arquebus job manager."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+arquebus-repo = { path = "../arquebus-repo", version = "0.1.0" }
+arquebus-proto = { path = "../arquebus-proto", version = "0.1.0" }
+sqlx = { workspace = true, features = ["postgres", "tls-rustls-ring-webpki"] }
+
+[lints]
+workspace = true
