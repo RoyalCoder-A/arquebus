@@ -465,7 +465,7 @@ impl Link {
             }
             Ok((_, HelloReply::Rejected { reason })) => Err(Stop::Rejected(reason)),
             Ok((_, HelloReply::Unauthorized {})) => Err(Stop::Unauthorized),
-            Ok((_, HelloReply::ClientWelcome {})) => {
+            Ok((_, HelloReply::ClientWelcome { .. })) => {
                 warn!(
                     addr = %self.addr,
                     "protocol violation: the broker answered a worker Hello with ClientWelcome; \

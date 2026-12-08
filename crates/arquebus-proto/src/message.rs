@@ -101,7 +101,12 @@ pub enum HelloReply {
         max_message_size: u32,
     },
     /// A client connection is accepted.
-    ClientWelcome {},
+    ClientWelcome {
+        /// Broker's maximum frame body size in bytes. The client adopts it for both directions of
+        /// its connection. `None` (absent, as sent by older brokers) means 8 MiB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_message_size: Option<u32>,
+    },
     /// The connection is refused and will be closed.
     ///
     /// Reasons are human-readable:

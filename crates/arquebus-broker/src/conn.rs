@@ -526,7 +526,9 @@ async fn run_client<R: Repo>(io: Io, ctx: ConnCtx<R>, mut stop: watch::Receiver<
         mut frames,
     } = io;
     let timeout = ctx.config.frame_read_timeout;
-    let welcome = HelloReply::ClientWelcome {};
+    let welcome = HelloReply::ClientWelcome {
+        max_message_size: Some(u32::try_from(ctx.config.max_message_size).unwrap_or(u32::MAX)),
+    };
     if write_handshake(peer, &mut writer, &welcome, timeout)
         .await
         .is_err()

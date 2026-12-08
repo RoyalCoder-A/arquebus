@@ -8,6 +8,7 @@
 //! |---------|---------|--------|
 //! | `broker` | yes | [`broker`]: run a broker in your application |
 //! | `worker` | yes | [`worker`]: run job handlers that pull work from a broker |
+//! | `client` | yes | [`client`]: submit jobs to a broker and wait for their results |
 //! | `sqlite` | no | `sqlite`: `SQLite` storage backend |
 //! | `postgres` | no | `postgres`: `PostgreSQL` storage backend |
 //!
@@ -16,8 +17,9 @@
 //! ## Security
 //!
 //! Authentication is optional and uses one shared secret token. Set the same `AuthToken` on
-//! `broker::BrokerConfig::auth_token` and `worker::WorkerConfig::auth_token`; clients send it in
-//! their `Hello` too. `AuthToken` is re-exported as `broker::AuthToken` and `worker::AuthToken`.
+//! `broker::BrokerConfig::auth_token`, `worker::WorkerConfig::auth_token` and
+//! `client::ClientConfig::auth_token`; clients send it in their `Hello` too. `AuthToken` is
+//! re-exported as `broker::AuthToken`, `worker::AuthToken` and `client::AuthToken`.
 //! Create a fresh random token with `AuthToken::generate()`. A connection with a missing or wrong
 //! token is answered with `Unauthorized` and closed. With no token configured (the default), the
 //! broker accepts anyone who can reach its port and logs a warning at start-up.
@@ -32,6 +34,8 @@
 
 #[cfg(feature = "broker")]
 pub use arquebus_broker as broker;
+#[cfg(feature = "client")]
+pub use arquebus_client as client;
 #[cfg(feature = "postgres")]
 pub use arquebus_postgres as postgres;
 #[cfg(feature = "sqlite")]

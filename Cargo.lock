@@ -13,6 +13,7 @@ name = "arquebus"
 version = "0.1.0"
 dependencies = [
  "arquebus-broker",
+ "arquebus-client",
  "arquebus-postgres",
  "arquebus-sqlite",
  "arquebus-worker",
@@ -24,6 +25,18 @@ version = "0.1.0"
 dependencies = [
  "arquebus-proto",
  "arquebus-repo",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "arquebus-client"
+version = "0.1.0"
+dependencies = [
+ "arquebus-proto",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

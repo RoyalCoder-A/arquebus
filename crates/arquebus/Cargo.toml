@@ -14,13 +14,15 @@ categories.workspace = true
 [dependencies]
 arquebus-broker = { path = "../arquebus-broker", version = "0.1.0", optional = true }
 arquebus-worker = { path = "../arquebus-worker", version = "0.1.0", optional = true }
+arquebus-client = { path = "../arquebus-client", version = "0.1.0", optional = true }
 arquebus-sqlite = { path = "../arquebus-sqlite", version = "0.1.0", optional = true }
 arquebus-postgres = { path = "../arquebus-postgres", version = "0.1.0", optional = true }
 
 [features]
-default = ["broker", "worker"]
+default = ["broker", "worker", "client"]
 broker = ["dep:arquebus-broker"]
 worker = ["dep:arquebus-worker"]
+client = ["dep:arquebus-client"]
 sqlite = ["dep:arquebus-sqlite"]
 postgres = ["dep:arquebus-postgres"]
 
