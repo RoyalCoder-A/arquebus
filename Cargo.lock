@@ -80,6 +80,7 @@ dependencies = [
  "arquebus-proto",
  "arquebus-repo",
  "sqlx",
+ "tokio",
 ]
 
 [[package]]

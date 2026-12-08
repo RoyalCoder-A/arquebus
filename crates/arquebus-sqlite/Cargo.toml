@@ -15,6 +15,7 @@ categories.workspace = true
 arquebus-repo = { path = "../arquebus-repo", version = "0.1.0" }
 arquebus-proto = { path = "../arquebus-proto", version = "0.1.0" }
 sqlx = { workspace = true, features = ["sqlite"] }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

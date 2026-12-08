@@ -6,6 +6,7 @@ use arquebus_repo::{
     Millis, NewJob, RepoError, UnitOfWork,
 };
 use sqlx::{Sqlite, Transaction};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::rows::{
     ClaimedRow, DefinitionRow, JobRow, backend, backoff_to_columns, cancel_reason_to_text,
@@ -14,16 +15,23 @@ use crate::rows::{
 
 /// One `SQLite` transaction (started with `BEGIN IMMEDIATE`).
 ///
+/// Each [`SqliteDb`](crate::SqliteDb) runs one unit of work at a time: a `SqliteUow` holds that
+/// database's write gate for its whole life and releases it when it is committed, rolled back or
+/// dropped.
+///
 /// Dropping it without calling [`UnitOfWork::commit`] rolls the transaction back.
 #[derive(Debug)]
 pub struct SqliteUow {
+    // Declared before `_gate` so the transaction is dropped (and its rollback queued) before the
+    // gate opens for the next unit of work.
     tx: Transaction<'static, Sqlite>,
+    _gate: OwnedMutexGuard<()>,
 }
 
 impl SqliteUow {
-    /// Wraps an open transaction.
-    pub(crate) fn new(tx: Transaction<'static, Sqlite>) -> Self {
-        Self { tx }
+    /// Wraps an open transaction together with the write-gate guard it runs under.
+    pub(crate) fn new(tx: Transaction<'static, Sqlite>, gate: OwnedMutexGuard<()>) -> Self {
+        Self { tx, _gate: gate }
     }
 }
 

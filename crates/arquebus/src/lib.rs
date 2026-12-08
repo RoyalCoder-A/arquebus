@@ -28,7 +28,8 @@
 //! the network can capture it. TLS is not provided. Bind brokers to a trusted network only, or
 //! tunnel the connection (VPN, SSH, stunnel).
 //!
-//! Each broker needs a database dedicated to arquebus.
+//! Each broker needs a database dedicated to arquebus. `SQLite` users should build their pool with
+//! the settings recommended in the `sqlite` module docs (WAL journal mode and a `busy_timeout`).
 //!
 //! This crate is under early development. Its API is not stable yet.
 

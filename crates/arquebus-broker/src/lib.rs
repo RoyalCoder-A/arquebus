@@ -29,6 +29,8 @@
 //!   storage it is retried until it succeeds or the claim is no longer current.
 //! - If storing a worker's `Complete` fails, the broker closes the worker's connection without an
 //!   `Ack`; the worker resumes its session and resends the completion.
+//! - A worker's heartbeats are answered and counted even while earlier completions from the same
+//!   connection are still being stored.
 //!
 //! Every claim of a job carries a **lease**, unique per claim (a refunded attempt reuses its
 //! attempt number but never its lease). `Assign`, `Complete`, `Ack` and the held jobs of a resume

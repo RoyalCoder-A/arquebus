@@ -43,6 +43,26 @@
 //! stop the writer at once; a broker stop also cuts a flush short, whether it is signalled before
 //! or during the flush, so the worker link is still handed back and re-queued promptly.
 //!
+//! ## Worker completions
+//!
+//! A worker connection never waits for storage while reading frames. Each `Complete` is put on a
+//! bounded queue feeding the connection's own completion task, which stores the completions
+//! one at a time, in arrival order, and queues each `Ack` only after its completion was stored. So
+//! a `Ping` behind a slow store is still read, counted for liveness and answered with `Pong` at
+//! once (a `Pong` may therefore overtake an `Ack`). The queue is bounded twice: at most 1024
+//! completions, and at most `2 × max_message_size` bytes of `Complete` frame bodies queued and not
+//! yet stored (each completion counts its frame's body length and gives its share back once it has
+//! been stored or dropped; one frame always fits). When either limit is reached the connection
+//! waits for room before reading the next frame. If a store fails or an outcome is unsupported, the task ends
+//! without that `Ack`, the connection closes, and completions still queued are dropped un-`Ack`ed
+//! (the worker resends them after resuming).
+//!
+//! Shutdown order: on a clean end of stream, the queue is closed and the task stores every
+//! completion still queued before the outbox is flushed; a broker stop during that drain, or a
+//! failed store, makes the end unclean (no flush). On any other close, the task is halted: the
+//! store in progress finishes and queued completions are discarded. The task always ends before
+//! the outbox is finished, so its handle on the outbox queue is gone by then.
+//!
 //! When a worker connection closes, the writer hands the link back, and every `Assign` still
 //! queued in it (never written) is re-queued with its attempt refunded (R9). An `Assign` whose
 //! write had started is treated as possibly delivered and is not refunded; the worker's resume or
@@ -54,12 +74,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arquebus_proto::{
-    BrokerToWorker, ClientMsg, ClientReply, FrameReader, FrameWriter, HeldJob, Hello, HelloReply,
-    JobDeclaration, JobState, ProtoError, Resume, Role, Wait, WorkerMsg, split,
+    AttemptOutcome, BrokerToWorker, ClientMsg, ClientReply, FrameReader, FrameWriter, HeldJob,
+    Hello, HelloReply, JobDeclaration, JobState, ProtoError, Resume, Role, Wait, WorkerMsg, split,
 };
 use arquebus_repo::{JobId, Repo};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -75,6 +95,15 @@ const LINK_CAPACITY: usize = 1024;
 
 /// Capacity of the queue carrying serialized frames from a connection to its writer task.
 const OUTBOX_CAPACITY: usize = 256;
+
+/// Capacity of the queue carrying a worker connection's `Complete`s to its completion task. When
+/// it is full, the connection waits for room before reading the next frame.
+const COMPLETION_QUEUE_CAPACITY: usize = 1024;
+
+/// Byte budget of a worker connection's completion queue, as a multiple of `max_message_size`:
+/// the bodies of the `Complete` frames queued and not yet stored may total at most this many
+/// times `max_message_size` bytes.
+const COMPLETION_BUDGET_FRAMES: usize = 2;
 
 /// Message sent to a client when a request failed in storage (details are logged, not sent).
 const STORAGE_ERROR: &str = "internal storage error";
@@ -309,36 +338,16 @@ fn log_write_timeout(peer: SocketAddr) {
     tracing::debug!(%peer, "frame not written within frame_read_timeout; closing connection");
 }
 
-/// A connection's writer task and the queue feeding it (see the module docs).
-struct Outbox {
+/// A cloneable handle on a connection's outbox queue: serializes frames and queues them for the
+/// writer task. The queue closes only once every handle (and the [`Outbox`]) is gone.
+#[derive(Clone)]
+struct OutboxTx {
     peer: SocketAddr,
     /// Serialized frames to write.
     tx: mpsc::Sender<Vec<u8>>,
-    /// Dropped to stop the writer, even mid write.
-    halt: oneshot::Sender<()>,
-    /// The writer task; yields the worker link it was reading, if any.
-    task: JoinHandle<Option<mpsc::Receiver<BrokerToWorker>>>,
 }
 
-impl Outbox {
-    /// Spawns the writer task. `link` is a worker connection's link (`None` for clients).
-    fn spawn(
-        peer: SocketAddr,
-        writer: FrameWriter,
-        link: Option<mpsc::Receiver<BrokerToWorker>>,
-        timeout: Duration,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel(OUTBOX_CAPACITY);
-        let (halt, halted) = oneshot::channel();
-        let task = tokio::spawn(write_loop(peer, writer, rx, link, halted, timeout));
-        Self {
-            peer,
-            tx,
-            halt,
-            task,
-        }
-    }
-
+impl OutboxTx {
     /// Queues one frame to a worker; waits while the queue is full.
     async fn send_worker(&self, msg: &BrokerToWorker) -> Result<(), Close> {
         let bytes = serde_json::to_vec(msg).map_err(|error| {
@@ -361,10 +370,57 @@ impl Outbox {
         // An error means the writer has stopped (and logged why).
         self.tx.send(bytes).await.map_err(|_| Close)
     }
+}
+
+/// A connection's writer task and the queue feeding it (see the module docs).
+struct Outbox {
+    peer: SocketAddr,
+    /// Queue of serialized frames to write.
+    tx: OutboxTx,
+    /// Dropped to stop the writer, even mid write.
+    halt: oneshot::Sender<()>,
+    /// The writer task; yields the worker link it was reading, if any.
+    task: JoinHandle<Option<mpsc::Receiver<BrokerToWorker>>>,
+}
+
+impl Outbox {
+    /// Spawns the writer task. `link` is a worker connection's link (`None` for clients).
+    fn spawn(
+        peer: SocketAddr,
+        writer: FrameWriter,
+        link: Option<mpsc::Receiver<BrokerToWorker>>,
+        timeout: Duration,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(OUTBOX_CAPACITY);
+        let (halt, halted) = oneshot::channel();
+        let task = tokio::spawn(write_loop(peer, writer, rx, link, halted, timeout));
+        Self {
+            peer,
+            tx: OutboxTx { peer, tx },
+            halt,
+            task,
+        }
+    }
+
+    /// A cloneable handle on the queue. The queue only closes (see [`Outbox::finish`]) once every
+    /// handle has been dropped.
+    fn sender(&self) -> OutboxTx {
+        self.tx.clone()
+    }
+
+    /// Queues one frame to a worker; waits while the queue is full.
+    async fn send_worker(&self, msg: &BrokerToWorker) -> Result<(), Close> {
+        self.tx.send_worker(msg).await
+    }
+
+    /// Queues one client reply; waits while the queue is full.
+    async fn send_client(&self, reply: &ClientReply) -> Result<(), Close> {
+        self.tx.send_client(reply).await
+    }
 
     /// Resolves once the writer task has stopped. Cancel-safe.
     async fn closed(&self) {
-        self.tx.closed().await;
+        self.tx.tx.closed().await;
     }
 
     /// Stops the writer task and returns the worker link it was reading, with every message it had
@@ -373,7 +429,9 @@ impl Outbox {
     /// With `flush = Some(timeout)` (clean end of stream from the peer) the queue is closed first
     /// and the writer writes the frames already queued; it is stopped (even mid write) once
     /// `timeout` has passed, or as soon as the broker stops (`stop`; a stop signalled before the
-    /// call is seen at once). With `flush = None` it is stopped at once, even mid write.
+    /// call is seen at once). With `flush = None` it is stopped at once, even mid write. Every
+    /// [`OutboxTx`] from [`Outbox::sender`] must have been dropped before the call, or the queue
+    /// does not close and a flush only ends at its timeout.
     async fn finish(
         self,
         flush: Option<Duration>,
@@ -966,17 +1024,49 @@ async fn run_worker<R: Repo>(
     } else {
         // Assigns queued on the link before Welcome was written are written after it.
         let out = Outbox::spawn(peer, writer, Some(link_rx), timeout);
+        let Completer {
+            tx: completions,
+            halt,
+            mut task,
+            budget,
+        } = Completer::spawn(ctx.clone(), peer, session_id.clone(), out.sender());
         let conn = WorkerConn {
             ctx: &ctx,
             peer,
             session_id: &session_id,
             link: &weak_link,
             out: &out,
+            completions: &completions,
+            budget: &budget,
         };
-        let clean_eof = conn.serve(&mut reader, &mut frames, &mut stop).await;
-        // On a clean end of stream, queued frames (`Ack`, `Pong`) are flushed first; `Assign`s
-        // still on the link are not written and are re-queued below.
-        out.finish(clean_eof.then_some(timeout), &mut stop).await
+        let clean_eof = conn
+            .serve(&mut reader, &mut frames, &mut stop, &mut task)
+            .await;
+        // Closing the queue lets the completion task end once it is empty.
+        drop(completions);
+        let drained = if clean_eof {
+            // Every completion received before the end of stream is stored and `Ack`ed, unless
+            // the broker stops (then only the store in progress finishes) or a store fails.
+            // Biased: a broker stop (even one signalled before this point) wins over the drain.
+            let stopping = tokio::select! {
+                biased;
+                () = stopped(&mut stop) => true,
+                () = task.ended() => false,
+            };
+            drop(halt);
+            let stored = task.join().await.is_ok();
+            !stopping && stored
+        } else {
+            // The store in progress, if any, finishes; queued completions are discarded without
+            // `Ack`, and the worker resends them after resuming.
+            drop(halt);
+            let _ = task.join().await;
+            false
+        };
+        // The completion task has ended, so its outbox handle is gone and the queue can close. On
+        // a clean, fully drained end of stream, queued frames (`Ack`, `Pong`) are flushed first;
+        // `Assign`s still on the link are not written and are re-queued below.
+        out.finish(drained.then_some(timeout), &mut stop).await
     };
 
     // Disconnect only detaches the link; the session lives until it misses pings for dead_after.
@@ -1001,17 +1091,24 @@ struct WorkerConn<'a, R> {
     link: &'a mpsc::WeakSender<BrokerToWorker>,
     /// Writer task of the connection.
     out: &'a Outbox,
+    /// Queue feeding the connection's completion task.
+    completions: &'a mpsc::Sender<PendingCompletion>,
+    /// Byte budget of the completion queue (see the module docs).
+    budget: &'a CompletionBudget,
 }
 
 impl<R: Repo> WorkerConn<'_, R> {
     /// Frame loop: until the peer closes, a frame is malformed or late, a message fails, the
-    /// writer stops (which includes the session ending or being resumed elsewhere), or the broker
-    /// stops. Returns `true` if the loop ended because the peer ended the stream cleanly.
+    /// writer stops (which includes the session ending or being resumed elsewhere), the
+    /// completion task ends (a store failed, an outcome was unsupported, or the writer stopped),
+    /// or the broker stops. Returns `true` if the loop ended because the peer ended the stream
+    /// cleanly.
     async fn serve(
         &self,
         reader: &mut FrameReader,
         frames: &mut FrameTimer,
         stop: &mut watch::Receiver<bool>,
+        completer: &mut CompletionTask,
     ) -> bool {
         let peer = self.peer;
         loop {
@@ -1023,11 +1120,20 @@ impl<R: Repo> WorkerConn<'_, R> {
             tokio::select! {
                 biased;
                 () = stopped(stop) => return false,
-                msg = reader.recv_json::<WorkerMsg>() => match msg {
-                    Ok(Some(msg)) => {
+                frame = reader.recv() => match frame {
+                    Ok(Some(bytes)) => {
                         frames.frame_done();
+                        let size = bytes.len();
+                        let msg = match serde_json::from_slice::<WorkerMsg>(&bytes) {
+                            Ok(msg) => msg,
+                            Err(error) => {
+                                log_proto_error(peer, &ProtoError::from(error));
+                                return false;
+                            }
+                        };
+                        drop(bytes);
                         self.ctx.registry.touch(self.session_id);
-                        if self.handle(msg).await.is_err() {
+                        if self.handle(msg, size).await.is_err() {
                             return false;
                         }
                     }
@@ -1039,12 +1145,15 @@ impl<R: Repo> WorkerConn<'_, R> {
                 },
                 () = frames.recheck() => {}
                 () = self.out.closed() => return false,
+                () = completer.ended() => return false,
             }
         }
     }
 
-    /// Handles one frame from the worker.
-    async fn handle(&self, msg: WorkerMsg) -> Result<(), Close> {
+    /// Handles one frame from the worker, whose body was `size` bytes long. Never waits for
+    /// storage: a `Complete` is queued for the completion task, waiting only while that queue is
+    /// full or its byte budget is used up.
+    async fn handle(&self, msg: WorkerMsg, size: usize) -> Result<(), Close> {
         let (ctx, peer, session_id) = (self.ctx, self.peer, self.session_id);
         match msg {
             WorkerMsg::Ping => self.out.send_worker(&BrokerToWorker::Pong).await,
@@ -1065,43 +1174,211 @@ impl<R: Repo> WorkerConn<'_, R> {
                 lease,
                 outcome,
             } => {
-                let ack = BrokerToWorker::Ack {
+                let budget = self.budget.acquire(size).await?;
+                let pending = PendingCompletion {
                     job_id,
                     attempt,
                     lease,
+                    outcome,
+                    _budget: budget,
                 };
-                match ctx
-                    .service
-                    .complete(JobId(job_id), lease, session_id, outcome)
-                    .await
-                {
-                    Ok(Completion::Final(state)) => {
-                        let sent = self.out.send_worker(&ack).await;
-                        ctx.registry.notify_final(JobId(job_id), &state);
-                        sent
-                    }
-                    Ok(Completion::Requeued) => {
-                        let sent = self.out.send_worker(&ack).await;
-                        ctx.registry.wake_dispatcher();
-                        sent
-                    }
-                    Ok(Completion::Stale) => self.out.send_worker(&ack).await,
-                    Ok(Completion::Unsupported) => {
-                        tracing::debug!(%peer, job_id, lease, "unsupported attempt outcome; closing connection");
-                        Err(Close)
-                    }
-                    Err(error) => {
-                        // R20: no Ack, and the connection closes, so the worker resumes its session
-                        // and resends the completion.
-                        tracing::error!(%error, job_id, lease, "recording a completion failed; closing the connection");
-                        Err(Close)
-                    }
-                }
+                // An error means the completion task has ended (and logged why).
+                self.completions.send(pending).await.map_err(|_| Close)
             }
             _ => {
                 tracing::debug!(%peer, "unsupported worker message; closing connection");
                 Err(Close)
             }
+        }
+    }
+}
+
+/// A `Complete` received from the worker, waiting to be stored by the completion task.
+struct PendingCompletion {
+    job_id: i64,
+    attempt: u32,
+    lease: u64,
+    outcome: AttemptOutcome,
+    /// The completion's share of the queue's byte budget; released when the completion has been
+    /// stored or is dropped.
+    _budget: OwnedSemaphorePermit,
+}
+
+/// Byte budget of a worker connection's completion queue: a semaphore with one permit per byte.
+struct CompletionBudget {
+    bytes: Arc<Semaphore>,
+    /// Total permits; no single acquire asks for more, so one frame always fits.
+    total: usize,
+}
+
+impl CompletionBudget {
+    /// A budget of `COMPLETION_BUDGET_FRAMES × max_message_size` bytes (capped at the semaphore's
+    /// limit).
+    fn new(max_message_size: usize) -> Self {
+        let total = max_message_size
+            .saturating_mul(COMPLETION_BUDGET_FRAMES)
+            .min(Semaphore::MAX_PERMITS);
+        Self {
+            bytes: Arc::new(Semaphore::new(total)),
+            total,
+        }
+    }
+
+    /// Waits until `size` bytes of budget are free and takes them. A frame body is at most
+    /// `max_message_size` bytes; the request is capped at the total (and at `u32::MAX`, the most
+    /// one acquire can ask for), so it can always be met once earlier completions are stored.
+    async fn acquire(&self, size: usize) -> Result<OwnedSemaphorePermit, Close> {
+        let wanted = size.min(self.total);
+        let wanted = u32::try_from(wanted).unwrap_or(u32::MAX);
+        // The semaphore is never closed; an error is treated as a closed connection.
+        Arc::clone(&self.bytes)
+            .acquire_many_owned(wanted)
+            .await
+            .map_err(|_| Close)
+    }
+}
+
+/// A worker connection's completion task and the queue feeding it (see the module docs).
+struct Completer {
+    /// Queue of completions to store; dropping it lets the task end once the queue is empty.
+    tx: mpsc::Sender<PendingCompletion>,
+    /// Dropped to stop the task after the store in progress, discarding queued completions.
+    halt: oneshot::Sender<()>,
+    /// The task.
+    task: CompletionTask,
+    /// Byte budget of the queue: `COMPLETION_BUDGET_FRAMES × max_message_size` bytes of
+    /// `Complete` frame bodies queued and not yet stored.
+    budget: CompletionBudget,
+}
+
+impl Completer {
+    /// Spawns the completion task of a worker connection; `out` is the connection's outbox, for
+    /// the `Ack`s.
+    fn spawn<R: Repo>(
+        ctx: ConnCtx<R>,
+        peer: SocketAddr,
+        session_id: String,
+        out: OutboxTx,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(COMPLETION_QUEUE_CAPACITY);
+        let (halt, halted) = oneshot::channel();
+        let budget = CompletionBudget::new(ctx.config.max_message_size);
+        let handle = tokio::spawn(complete_loop(ctx, peer, session_id, out, rx, halted));
+        Self {
+            tx,
+            halt,
+            budget,
+            task: CompletionTask {
+                handle,
+                result: None,
+            },
+        }
+    }
+}
+
+/// The join handle of a completion task, remembering its result once it has ended (a
+/// [`JoinHandle`] must not be polled again after it has returned).
+struct CompletionTask {
+    handle: JoinHandle<Result<(), Close>>,
+    /// The task's result once it has ended; a failed (panicked) task counts as `Err(Close)`.
+    result: Option<Result<(), Close>>,
+}
+
+impl CompletionTask {
+    /// Resolves once the task has ended (at once if it already has). Cancel-safe.
+    async fn ended(&mut self) {
+        if self.result.is_some() {
+            return;
+        }
+        let result = match (&mut self.handle).await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::error!(%error, "connection completion task failed");
+                Err(Close)
+            }
+        };
+        self.result = Some(result);
+    }
+
+    /// Waits for the task to end and returns its result.
+    async fn join(mut self) -> Result<(), Close> {
+        self.ended().await;
+        self.result.unwrap_or(Err(Close))
+    }
+}
+
+/// Body of a completion task: stores the connection's completions one at a time, in arrival
+/// order, until the queue is closed and empty or `halted` resolves (checked only between
+/// completions, so a store in progress always finishes). Returns `Err(Close)` as soon as one
+/// completion fails (its `Ack` is not sent and later queued completions are dropped).
+async fn complete_loop<R: Repo>(
+    ctx: ConnCtx<R>,
+    peer: SocketAddr,
+    session_id: String,
+    out: OutboxTx,
+    mut rx: mpsc::Receiver<PendingCompletion>,
+    mut halted: oneshot::Receiver<()>,
+) -> Result<(), Close> {
+    loop {
+        // Biased: a halt wins over the completions still queued.
+        tokio::select! {
+            biased;
+            _ = &mut halted => return Ok(()),
+            completion = rx.recv() => match completion {
+                Some(completion) => {
+                    store_completion(&ctx, peer, &session_id, &out, completion).await?;
+                }
+                None => return Ok(()),
+            },
+        }
+    }
+}
+
+/// Stores one completion and, once it is stored, queues its `Ack`.
+async fn store_completion<R: Repo>(
+    ctx: &ConnCtx<R>,
+    peer: SocketAddr,
+    session_id: &str,
+    out: &OutboxTx,
+    completion: PendingCompletion,
+) -> Result<(), Close> {
+    let PendingCompletion {
+        job_id,
+        attempt,
+        lease,
+        outcome,
+        _budget,
+    } = completion;
+    let ack = BrokerToWorker::Ack {
+        job_id,
+        attempt,
+        lease,
+    };
+    match ctx
+        .service
+        .complete(JobId(job_id), lease, session_id, outcome)
+        .await
+    {
+        Ok(Completion::Final(state)) => {
+            let sent = out.send_worker(&ack).await;
+            ctx.registry.notify_final(JobId(job_id), &state);
+            sent
+        }
+        Ok(Completion::Requeued) => {
+            let sent = out.send_worker(&ack).await;
+            ctx.registry.wake_dispatcher();
+            sent
+        }
+        Ok(Completion::Stale) => out.send_worker(&ack).await,
+        Ok(Completion::Unsupported) => {
+            tracing::debug!(%peer, job_id, lease, "unsupported attempt outcome; closing connection");
+            Err(Close)
+        }
+        Err(error) => {
+            // R20: no Ack, and the connection closes, so the worker resumes its session and
+            // resends the completion.
+            tracing::error!(%error, job_id, lease, "recording a completion failed; closing the connection");
+            Err(Close)
         }
     }
 }
